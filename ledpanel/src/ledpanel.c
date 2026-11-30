@@ -5,6 +5,7 @@ int INPUT = GPIO6;
 int LATCH = GPIO8;
 int ROW_PINS = (GPIO2 | GPIO3 | GPIO4 | GPIO5);
 int ALL_PINS = (GPIO2 | GPIO3 | GPIO4 | GPIO5 | GPIO6 | GPIO7 | GPIO8);
+uint32_t fb[16][6] = {0};
 
 static void push_bit(int bit) {
     gpio_clear(GPIOC, CLOCK);
@@ -47,18 +48,15 @@ int main(void) {
     gpio_mode_setup(GPIOC, GPIO_MODE_OUTPUT, GPIO_PUPD_NONE, ALL_PINS );            //GPIO Port Name, GPIO Mode, GPIO Push Up Pull Down Mode, GPIO Pin Number
     gpio_set_output_options(GPIOC, GPIO_OTYPE_PP, GPIO_OSPEED_100MHZ, ALL_PINS);   //GPIO Port Name, GPIO Pin Driver Type, GPIO Pin Speed, GPIO Pin Number
 
-    gpio_clear(GPIOC, LATCH);
+    fb[0][0] = 0xFFFFFFFFu;
+    fb[15][3] = 0xFFFFFFFFu;
 
-    gpio_clear(GPIOC, GPIO2);
-    gpio_clear(GPIOC, GPIO3);
-    gpio_clear(GPIOC, GPIO4);
-    gpio_clear(GPIOC, GPIO5);
-    gpio_set(GPIOC, GPIO2);
+    
+    
 
-    for (int i=0; i<192; i++) {
-        inputClock();
+    while (1){
+        for (uint8_t r =0; r <16; r++){
+            write_row(r, fb[r][0], fb[r][1], fb[r][2], fb[r][3], fb[r][4], fb[r][5]);
+        }
     }
-    gpio_set(GPIOC, LATCH);
-
-    while (1){}
 }
