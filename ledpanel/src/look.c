@@ -9,11 +9,11 @@
  * What it does
  *   - Joystick A moves the left (red) paddle, joystick B the right (green) one.
  *   - The white ball bounces off the paddles and the blue top/bottom walls.
- *     Where it hits the paddle sets its angle, and every hit speeds it up a bit.
+ *     Where it hits the paddle sets its angle. The speed never changes.
  *   - If the ball reaches the left or right edge, the other player scores.
  *   - Scores are 3x5 seven-segment digits at the top; the ball is drawn on top
  *     of them, so it is never hidden.
- *   - First to WIN_SCORE gets a celebration, then the game restarts.
+ *   - When a player reaches WIN_SCORE the scores reset and a new game starts.
  *
  * How the panel is driven (and why)
  *   Your observations show that only the currently selected row pair lights up:
@@ -112,12 +112,10 @@
 #endif
 #define PADDLE_LEN          6
 #define STEP_MS             20   /* game update period: 50 updates per second */
-#define BALL_START_SPEED    64   /* in 1/256 pixel per update (64 = 12.5 px/s) */
-#define BALL_SPEED_UP       10   /* added on every paddle hit                  */
-#define BALL_MAX_SPEED      200  /* must stay below 256 (1 pixel per update)   */
+#define BALL_SPEED          64   /* 1/256 pixel per update (64 = 12.5 px/s);   */
+                                 /* constant, must stay below 256              */
 #define SERVE_STEPS         50   /* ball blinks in the middle for 1 s          */
 #define POINT_STEPS         40   /* pause 0.8 s after a point                  */
-#define WIN_STEPS           200  /* celebration lasts 4 s                      */
 
 #define CPU_HZ              8000000u   /* default internal oscillator */
 
@@ -352,16 +350,6 @@ static void draw_digit(int digit, int x, int y, uint8_t colour)
     }
 }
 
-/* Diamond outline: all pixels with |dx| + |dy| == r. */
-static void draw_diamond(int cx, int cy, int r, uint8_t colour)
-{
-    for (int dx = -r; dx <= r; dx++) {
-        int dy = r - (dx < 0 ? -dx : dx);
-        set_pixel(cx + dx, cy + dy, colour);
-        set_pixel(cx + dx, cy - dy, colour);
-    }
-}
-
 /* ========================================================================== */
 /*  Joysticks (ADC1)                                                           */
 /* ========================================================================== */
@@ -456,7 +444,7 @@ static void stick_update(struct stick *s)
 /*  Game                                                                       */
 /* ========================================================================== */
 
-enum game_state { SERVE, PLAY, POINT, WIN };
+enum game_state { SERVE, PLAY, POINT };
 
 static enum game_state state;
 static int     state_timer;          /* game updates since the state started */
@@ -464,7 +452,6 @@ static int     score[2];
 static int     last_scorer;
 static int32_t bx, by;               /* ball position, fixed point */
 static int32_t vx, vy;               /* ball velocity, fixed point per update */
-static int32_t speed;                /* horizontal speed */
 static uint32_t rng = 0x2545F491u;
 
 static uint32_t random_u32(void)     /* xorshift32 */
@@ -478,11 +465,10 @@ static uint32_t random_u32(void)     /* xorshift32 */
 /* Put the ball in the middle, ready to go towards player 'towards'. */
 static void serve(int towards)
 {
-    speed = BALL_START_SPEED;
     bx = TO_FP(15) + FP_HALF + (towards == RIGHT ? 0 : FP_HALF);  /* x = 15.5 or 16 */
     by = TO_FP(10 + (int)(random_u32() % 11)) + FP_HALF;         /* rows 10..20 */
-    vx = (towards == RIGHT) ? speed : -speed;
-    vy = (int32_t)(speed * (1 + (int32_t)(random_u32() % 3)) / 4);  /* 1/4..3/4 */
+    vx = (towards == RIGHT) ? BALL_SPEED : -BALL_SPEED;
+    vy = (int32_t)(BALL_SPEED * (1 + (int32_t)(random_u32() % 3)) / 4);  /* 1/4..3/4 */
     if (random_u32() & 1u) {
         vy = -vy;
     }
@@ -511,11 +497,8 @@ static void bounce(int paddle_top, int ball_y, int new_dir)
     if (offset < 0)              offset = 0;
     if (offset > PADDLE_LEN - 1) offset = PADDLE_LEN - 1;
 
-    speed += BALL_SPEED_UP;
-    if (speed > BALL_MAX_SPEED) speed = BALL_MAX_SPEED;
-
-    vx = new_dir * speed;
-    vy = speed * (2 * offset - (PADDLE_LEN - 1)) * 3 / (4 * (PADDLE_LEN - 1));
+    vx = new_dir * BALL_SPEED;
+    vy = BALL_SPEED * (2 * offset - (PADDLE_LEN - 1)) * 3 / (4 * (PADDLE_LEN - 1));
 
     /* put the ball just in front of the paddle */
     bx = (new_dir > 0) ? TO_FP(LEFT_PADDLE_X + 1) + FP_HALF
@@ -526,7 +509,7 @@ static void point_to(int player)
 {
     score[player]++;
     last_scorer = player;
-    state = (score[player] >= WIN_SCORE) ? WIN : POINT;
+    state = POINT;
     state_timer = 0;
 }
 
@@ -578,12 +561,11 @@ static void game_step(void)
         break;
     case POINT:
         if (state_timer >= POINT_STEPS) {
-            serve(last_scorer == LEFT ? RIGHT : LEFT);   /* towards the loser */
-        }
-        break;
-    case WIN:
-        if (state_timer >= WIN_STEPS) {
-            new_game();
+            if (score[last_scorer] >= WIN_SCORE) {
+                new_game();                              /* someone won: start again */
+            } else {
+                serve(last_scorer == LEFT ? RIGHT : LEFT);   /* towards the loser */
+            }
         }
         break;
     }
@@ -600,35 +582,11 @@ static void draw_scores(int blink_player)
     }
 }
 
-static void draw_celebration(void)
-{
-    int winner = last_scorer;
-    int cx = (winner == LEFT) ? 8 : 23;
-    static const uint8_t ring_colour[4] = { 0, YELLOW, WHITE, MAGENTA };
-
-    /* rings spreading out from the winner's side */
-    for (int k = 0; k < 4; k++) {
-        int r = (state_timer / 2 + k * 6) % 24;
-        draw_diamond(cx, 15, r, k == 0 ? player_colour[winner] : ring_colour[k]);
-    }
-    /* winner's paddle stretches to full height and flashes */
-    if ((state_timer / 5) % 2) {
-        draw_vline(winner == LEFT ? LEFT_PADDLE_X : RIGHT_PADDLE_X,
-                   FIELD_TOP, FIELD_BOTTOM, player_colour[winner]);
-    }
-    draw_scores(winner);
-}
-
 static void draw_game(void)
 {
     fb_clear();
     draw_hline(0, 0, 31, WALL_COLOUR);
     draw_hline(31, 0, 31, WALL_COLOUR);
-
-    if (state == WIN) {
-        draw_celebration();
-        return;
-    }
 
     draw_scores(state == POINT ? last_scorer : -1);
     draw_vline(LEFT_PADDLE_X, stick[LEFT].top, stick[LEFT].top + PADDLE_LEN - 1,
