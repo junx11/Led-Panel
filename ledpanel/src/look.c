@@ -10,10 +10,9 @@
  *   - Joystick A moves the left (red) paddle, joystick B the right (green) one.
  *   - The white ball bounces off the paddles and the blue top/bottom walls.
  *     Where it hits the paddle sets its angle. The speed never changes.
- *   - If the ball reaches the left or right edge, the other player scores.
- *   - Scores are 3x5 seven-segment digits at the top; the ball is drawn on top
- *     of them, so it is never hidden.
- *   - When a player reaches WIN_SCORE the scores reset and a new game starts.
+ *   - If the ball reaches the left or right edge, it blinks there briefly and
+ *     is then served again from the middle, towards the player who missed.
+ *   - There is no score and no winner: the game just keeps going.
  *
  * How the panel is driven (and why)
  *   Your observations show that only the currently selected row pair lights up:
@@ -107,15 +106,12 @@
 #endif
 
 /* Game */
-#ifndef WIN_SCORE
-#define WIN_SCORE           5    /* 1..9 */
-#endif
 #define PADDLE_LEN          6
 #define STEP_MS             20   /* game update period: 50 updates per second */
 #define BALL_SPEED          64   /* 1/256 pixel per update (64 = 12.5 px/s);   */
                                  /* constant, must stay below 256              */
 #define SERVE_STEPS         50   /* ball blinks in the middle for 1 s          */
-#define POINT_STEPS         40   /* pause 0.8 s after a point                  */
+#define MISS_STEPS          40   /* pause 0.8 s after a miss                   */
 
 #define CPU_HZ              8000000u   /* default internal oscillator */
 
@@ -146,9 +142,6 @@ static const uint8_t player_colour[2] = { RED, GREEN };
 #define RIGHT_PADDLE_X   30
 #define PADDLE_TOP_MIN   FIELD_TOP
 #define PADDLE_TOP_MAX   (FIELD_BOTTOM - PADDLE_LEN + 1)
-#define LEFT_SCORE_X     10
-#define RIGHT_SCORE_X    19
-#define SCORE_Y          3
 
 /* Ball position and speed are fixed point: 256 units = 1 pixel. */
 #define FP_SHIFT  8
@@ -322,34 +315,6 @@ static void draw_rect(int x0, int y0, int x1, int y1, uint8_t colour)
     }
 }
 
-/* 3x5 seven-segment style digits. 5 rows of 3 bits, top row first,
- * bit 2 = left column. */
-static const uint16_t digit_font[10] = {
-    0x7B6F, /* 0: 111 101 101 101 111 */
-    0x1249, /* 1: 001 001 001 001 001 */
-    0x73E7, /* 2: 111 001 111 100 111 */
-    0x73CF, /* 3: 111 001 111 001 111 */
-    0x5BC9, /* 4: 101 101 111 001 001 */
-    0x79CF, /* 5: 111 100 111 001 111 */
-    0x79EF, /* 6: 111 100 111 101 111 */
-    0x7249, /* 7: 111 001 001 001 001 */
-    0x7BEF, /* 8: 111 101 111 101 111 */
-    0x7BCF, /* 9: 111 101 111 001 111 */
-};
-
-static void draw_digit(int digit, int x, int y, uint8_t colour)
-{
-    uint16_t glyph = digit_font[digit % 10];
-    for (int row = 0; row < 5; row++) {
-        for (int col = 0; col < 3; col++) {
-            int bit = 14 - (row * 3 + col);
-            if (glyph & (1u << bit)) {
-                set_pixel(x + col, y + row, colour);
-            }
-        }
-    }
-}
-
 /* ========================================================================== */
 /*  Joysticks (ADC1)                                                           */
 /* ========================================================================== */
@@ -444,12 +409,11 @@ static void stick_update(struct stick *s)
 /*  Game                                                                       */
 /* ========================================================================== */
 
-enum game_state { SERVE, PLAY, POINT };
+enum game_state { SERVE, PLAY, MISS };
 
 static enum game_state state;
 static int     state_timer;          /* game updates since the state started */
-static int     score[2];
-static int     last_scorer;
+static int     last_miss;            /* player who let the ball through */
 static int32_t bx, by;               /* ball position, fixed point */
 static int32_t vx, vy;               /* ball velocity, fixed point per update */
 static uint32_t rng = 0x2545F491u;
@@ -476,13 +440,6 @@ static void serve(int towards)
     state_timer = 0;
 }
 
-static void new_game(void)
-{
-    score[LEFT] = 0;
-    score[RIGHT] = 0;
-    serve((random_u32() & 1u) ? LEFT : RIGHT);
-}
-
 /* Is row y on (or within one pixel of the ends of) the paddle? */
 static bool paddle_covers(int top, int y)
 {
@@ -505,11 +462,10 @@ static void bounce(int paddle_top, int ball_y, int new_dir)
                        : TO_FP(RIGHT_PADDLE_X - 1) + FP_HALF;
 }
 
-static void point_to(int player)
+static void missed_by(int player)
 {
-    score[player]++;
-    last_scorer = player;
-    state = POINT;
+    last_miss = player;
+    state = MISS;
     state_timer = 0;
 }
 
@@ -539,9 +495,9 @@ static void move_ball(void)
                && paddle_covers(stick[RIGHT].top, y)) {
         bounce(stick[RIGHT].top, y, -1);
     } else if (x <= 0) {
-        point_to(RIGHT);                 /* reached the left edge */
+        missed_by(LEFT);                 /* reached the left edge */
     } else if (x >= 31) {
-        point_to(LEFT);                  /* reached the right edge */
+        missed_by(RIGHT);                /* reached the right edge */
     }
 }
 
@@ -559,26 +515,11 @@ static void game_step(void)
     case PLAY:
         move_ball();
         break;
-    case POINT:
-        if (state_timer >= POINT_STEPS) {
-            if (score[last_scorer] >= WIN_SCORE) {
-                new_game();                              /* someone won: start again */
-            } else {
-                serve(last_scorer == LEFT ? RIGHT : LEFT);   /* towards the loser */
-            }
+    case MISS:
+        if (state_timer >= MISS_STEPS) {
+            serve(last_miss);            /* towards the player who missed */
         }
         break;
-    }
-}
-
-static void draw_scores(int blink_player)
-{
-    for (int p = LEFT; p <= RIGHT; p++) {
-        if (p == blink_player && (state_timer / 6) % 2) {
-            continue;                    /* blinking: hidden this time */
-        }
-        draw_digit(score[p], p == LEFT ? LEFT_SCORE_X : RIGHT_SCORE_X, SCORE_Y,
-                   player_colour[p]);
     }
 }
 
@@ -588,16 +529,15 @@ static void draw_game(void)
     draw_hline(0, 0, 31, WALL_COLOUR);
     draw_hline(31, 0, 31, WALL_COLOUR);
 
-    draw_scores(state == POINT ? last_scorer : -1);
     draw_vline(LEFT_PADDLE_X, stick[LEFT].top, stick[LEFT].top + PADDLE_LEN - 1,
                player_colour[LEFT]);
     draw_vline(RIGHT_PADDLE_X, stick[RIGHT].top, stick[RIGHT].top + PADDLE_LEN - 1,
                player_colour[RIGHT]);
 
-    /* ball last, so it is drawn over the scores */
+    /* the ball blinks while waiting to be served and after a miss */
     bool show_ball = true;
-    if (state == SERVE) {
-        show_ball = (state_timer / 8) % 2 == 0;   /* blink before the serve */
+    if (state == SERVE || state == MISS) {
+        show_ball = (state_timer / 8) % 2 == 0;
     }
     if (show_ball) {
         set_pixel(PIX(bx), PIX(by), BALL_COLOUR);
@@ -633,7 +573,7 @@ int main(void)
     stick_init(&stick[RIGHT], RIGHT_STICK_CHANNEL, RIGHT_STICK_INVERT);
     rng ^= ((uint32_t)stick[LEFT].smooth4 << 16) ^ (uint32_t)stick[RIGHT].smooth4;
 
-    new_game();
+    serve((random_u32() & 1u) ? LEFT : RIGHT);
     uint32_t next_step = ms_ticks;
 
     while (1) {
